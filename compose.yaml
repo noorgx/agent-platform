@@ -1,0 +1,143 @@
+name: agent-platform
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://platform:platform-lab-only@db:5432/platform
+  READER_DATABASE_URL: postgresql://app_reader:reader-lab-only@db:5432/platform
+  GATEWAY_URL: http://litellm:4000
+  GATEWAY_MASTER_KEY: sk-master-lab-only
+  ISSUER: http://api:8100
+  JWKS_URL: http://api:8100/.well-known/jwks.json
+  SIGNING_KEY_FILE: /secrets/signing.pem
+  TEAM_KEYS_FILE: /secrets/team-keys.json
+  MCP_DOCS_URL: http://mcp-docs:8201/mcp
+  MCP_DIRECTORY_URL: http://mcp-directory:8202/mcp
+  MCP_TICKETS_URL: http://mcp-tickets:8203/mcp
+  LANGFUSE_HOST: http://langfuse:3000
+  LANGFUSE_PUBLIC_KEY: pk-lf-lab-only
+  LANGFUSE_SECRET_KEY: sk-lf-lab-only
+
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://platform:platform-lab-only@db:5432/langfuse
+  SALT: lab-only-salt
+  ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+  NEXTAUTH_SECRET: lab-only-nextauth
+  NEXTAUTH_URL: http://localhost:3020
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse-lab-only
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ""
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: langfuse-lab-only
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  TELEMETRY_ENABLED: "false"
+  LANGFUSE_INIT_ORG_ID: kestrel
+  LANGFUSE_INIT_ORG_NAME: Kestrel (lab)
+  LANGFUSE_INIT_PROJECT_ID: agent-platform
+  LANGFUSE_INIT_PROJECT_NAME: Agent platform
+  LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-lab-only
+  LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-lab-only
+  LANGFUSE_INIT_USER_EMAIL: admin@kestrel.example
+  LANGFUSE_INIT_USER_NAME: Lab admin
+  LANGFUSE_INIT_USER_PASSWORD: lab-only-password
+
+services:
+  db:
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    environment: { POSTGRES_USER: platform, POSTGRES_PASSWORD: platform-lab-only, POSTGRES_DB: platform }
+    command: ["postgres", "-c", "max_connections=300"]
+    ports: ["127.0.0.1:5440:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data, ./db/init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro, ./db/schema.sql:/schema/schema.sql:ro]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "platform", "-d", "platform"], interval: 3s, retries: 40 }
+
+  ollama:
+    image: ollama/ollama:latest
+    volumes: ["ollama:/root/.ollama"]
+    environment: { OLLAMA_KEEP_ALIVE: 24h, OLLAMA_NUM_PARALLEL: "4" }
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: sk-master-lab-only
+      DATABASE_URL: postgresql://platform:platform-lab-only@db:5432/litellm
+      STORE_MODEL_IN_DB: "False"
+    volumes: [./litellm/config.yaml:/app/config.yaml:ro]
+    ports: ["127.0.0.1:4000:4000"]
+    depends_on: { db: { condition: service_healthy }, ollama: { condition: service_started } }
+    healthcheck: { test: ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:4000/health/liveliness')\""], interval: 5s, retries: 60 }
+
+  api:
+    build: .
+    image: agent-platform-app
+    environment: { <<: *app-env, CORS_ORIGINS: "http://localhost:3010,http://127.0.0.1:3010" }
+    volumes: [./secrets:/secrets]
+    ports: ["127.0.0.1:8100:8100"]
+    depends_on: { db: { condition: service_healthy }, litellm: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8100/health')"], interval: 3s, retries: 40 }
+
+  mcp-docs: &mcp
+    image: agent-platform-app
+    command: ["python", "-m", "agentplatform.mcp_servers.docs"]
+    environment: { <<: *app-env, PORT: "8201", ALLOWED_HOSTS: "mcp-docs:*,localhost:*,127.0.0.1:*" }
+    volumes: [./secrets:/secrets:ro]
+    ports: ["127.0.0.1:8201:8201"]
+    depends_on: { api: { condition: service_healthy } }
+  mcp-directory:
+    <<: *mcp
+    command: ["python", "-m", "agentplatform.mcp_servers.directory"]
+    environment: { <<: *app-env, PORT: "8202", ALLOWED_HOSTS: "mcp-directory:*,localhost:*,127.0.0.1:*" }
+    ports: ["127.0.0.1:8202:8202"]
+  mcp-tickets:
+    <<: *mcp
+    command: ["python", "-m", "agentplatform.mcp_servers.tickets"]
+    environment: { <<: *app-env, PORT: "8203", ALLOWED_HOSTS: "mcp-tickets:*,localhost:*,127.0.0.1:*" }
+    ports: ["127.0.0.1:8203:8203"]
+
+  # Observability: Langfuse v3 (web + worker, ClickHouse, Redis, S3-compatible storage).
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment: { CLICKHOUSE_DB: default, CLICKHOUSE_USER: clickhouse, CLICKHOUSE_PASSWORD: clickhouse-lab-only }
+    volumes: [chdata:/var/lib/clickhouse]
+    ulimits: { nofile: { soft: 262144, hard: 262144 } }
+    healthcheck: { test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping"], interval: 5s, retries: 30 }
+  redis:
+    image: valkey/valkey:8.1-alpine
+  minio:
+    image: chainguard/minio:latest
+    command: ["server", "/data"]
+    environment: { MINIO_ROOT_USER: langfuse, MINIO_ROOT_PASSWORD: langfuse-lab-only }
+    volumes: [s3data:/data]
+  minio-init:
+    image: chainguard/minio-client:latest
+    entrypoint: ["mc", "mb", "--ignore-existing", "s3/langfuse"]
+    environment: { MC_HOST_s3: "http://langfuse:langfuse-lab-only@minio:9000" }
+    restart: on-failure
+    depends_on: { minio: { condition: service_started } }
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    environment: *langfuse-env
+    depends_on: { db: { condition: service_healthy }, clickhouse: { condition: service_healthy }, minio-init: { condition: service_completed_successfully }, redis: { condition: service_started } }
+  langfuse:
+    image: langfuse/langfuse:3
+    environment: *langfuse-env
+    ports: ["127.0.0.1:3020:3000"]
+    depends_on: { db: { condition: service_healthy }, clickhouse: { condition: service_healthy }, minio-init: { condition: service_completed_successfully }, redis: { condition: service_started } }
+
+volumes:
+  pgdata: {}
+  chdata: {}
+  s3data: {}
+  ollama:
+    external: true
+    name: ${OLLAMA_VOLUME:-support-rag_ollama}

@@ -1,0 +1,35 @@
+# One gateway for every model call. Teams get virtual keys with a monthly budget; the gateway
+# refuses calls once a team's budget is spent. Local models are priced at Claude Sonnet 5.5 list
+# prices (USD 2 / 10 per million tokens) so spend and caps behave as they would in production.
+model_list:
+  - model_name: chat
+    litellm_params:
+      model: ollama_chat/qwen3.5:4b
+      api_base: http://ollama:11434
+      think: false
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+  - model_name: judge
+    litellm_params:
+      model: ollama_chat/qwen3.5:4b
+      api_base: http://ollama:11434
+      think: false
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+  - model_name: embed
+    litellm_params:
+      model: ollama/qwen3-embedding:0.6b
+      api_base: http://ollama:11434
+      input_cost_per_token: 0.00000002
+  # Production (Azure): point the same names at hosted models, for example
+  #   chat:  anthropic/claude-sonnet-5-5 (key from Key Vault)
+  #   judge: anthropic/claude-haiku-5-5
+  #   embed: azure/text-embedding-3-large (dimensions: 1024)
+
+router_settings:
+  num_retries: 2
+  timeout: 120
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
