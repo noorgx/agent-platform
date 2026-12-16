@@ -1,0 +1,66 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:0.8.7-pg17-bookworm
+        env: { POSTGRES_USER: platform, POSTGRES_PASSWORD: platform-lab-only, POSTGRES_DB: platform }
+        ports: ["5440:5432"]
+        options: --health-cmd "pg_isready -U platform" --health-interval 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: uv run ruff check agentplatform tests scripts
+      - name: Schema and a small seeded corpus (fixed vectors, no model needed)
+        run: |
+          PGPASSWORD=platform-lab-only psql -h localhost -p 5440 -U platform -d platform -f db/schema.sql
+          uv run python scripts/seed_test_vectors.py
+      - run: uv run pytest -q
+
+  web:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: web } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24, cache: npm, cache-dependency-path: web/package-lock.json }
+      - run: npm ci && npx tsc --noEmit && npx next build
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: deploy/terraform } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check -recursive && terraform init -backend=false && terraform validate
+
+  e2e:
+    needs: [unit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - name: Stack (CPU Ollama, models pulled into a fresh volume)
+        run: |
+          docker volume create agent-ollama
+          docker run --rm -v agent-ollama:/root/.ollama ollama/ollama:latest sh -c "ollama serve & sleep 5; ollama pull qwen3.5:4b; ollama pull qwen3-embedding:0.6b"
+          sed -i '/devices: \[{ driver: nvidia/d; /reservations:/d; /resources:/d; /deploy:/d' compose.yaml
+          OLLAMA_VOLUME=agent-ollama docker compose up -d --build --wait db litellm
+          uv run python scripts/bootstrap.py
+          uv run python -m agentplatform.ingest corpus
+          OLLAMA_VOLUME=agent-ollama docker compose up -d --build --wait
+      - run: uv run python scripts/smoke.py
+      - run: npx -y promptfoo@0.128.0 eval -c evals/promptfooconfig.yaml -j 2 --no-cache
+        env: { PROMPTFOO_DISABLE_TELEMETRY: "1" }
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: results, path: "load/*.json" }
