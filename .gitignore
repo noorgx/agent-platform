@@ -1,0 +1,15 @@
+secrets/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+.next/
+deploy/terraform/.terraform/
+*.tfstate*
+.env
+web/.env.local
+load/results/*.json
+evals/results.json
+evals/promptfoo.log
+web/next-env.d.ts
+.playwright-mcp/
