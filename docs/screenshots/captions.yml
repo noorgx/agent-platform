@@ -1,0 +1,5 @@
+01-chat-hr.png: "Carol (HR) asks for band B4: EUR 72,000 to 92,000, cited from hr-salary-bands"
+02-chat-engineering-denied.png: "Same question from engineering: RLS returns no rows, the agent says it cannot find it"
+03-budget-cap.png: "The pilot team's USD 0.003 cap: third question gets \"team budget used up\""
+04-admin-teams.png: "Admin view: spend, budget and answer quality per team"
+05-langfuse-traces.png: "Every answer is a Langfuse trace with user, team tag and scores"
